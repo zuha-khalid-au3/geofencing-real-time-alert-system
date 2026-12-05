@@ -32,15 +32,10 @@ Then open <http://localhost:5173>. For a no-Docker macOS workflow, API examples,
 
 `POST/GET /geofences`, `POST/GET /vehicles`, `POST /vehicles/location`, `GET /vehicles/location/{vehicle_id}`, `POST /alerts/configure`, `GET /alerts`, `GET /violations/history`, and `GET /ws/alerts` are implemented according to the assessment contract.
 
-## Submission
+## Submission placeholders
 
 - GitHub repository (private): https://github.com/zuha-khalid-au3/geofencing-real-time-alert-system
-- Docker Hub image: _add after `docker push` (needs Docker Hub login)_
-- Frontend URL: _add after Vercel/Netlify/Cloudflare deploy_
-- Backend URL: _add after Docker host deploy (Render/Railway/Fly)_
-- Demo video: _add after recording (Loom/YouTube unlisted)_
-
-### MapUp collaborators invited
-
-Invites sent (Write access; free GitHub accounts cannot grant Read-only): `dewanshpatle`, `vedantp`, `ajayap`, `jyotis`, `tanishqs`, `naveenn`, `dewanshp`, `parask`.  
-If any account is missing (`asijitp`, `karkuvelpandip`), invite them manually from GitHub → Settings → Collaborators using the emails in the assessment README.
+- Docker Hub image: _add after pushing the backend image_
+- Frontend URL: _add after deployment_
+- Backend URL: _add after deployment_
+- Demo video: _add after recording_
