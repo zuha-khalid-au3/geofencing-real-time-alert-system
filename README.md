@@ -36,6 +36,6 @@ Then open <http://localhost:5173>. For a no-Docker macOS workflow, API examples,
 
 - GitHub repository (private): https://github.com/zuha-khalid-au3/geofencing-real-time-alert-system
 - Docker Hub image: https://hub.docker.com/r/zuhakk/geofencing-alert-backend (`docker pull zuhakk/geofencing-alert-backend:latest`)
-- Frontend URL: _add after deployment_
-- Backend URL: _add after deployment_
+- Frontend URL: https://geosentinel-7lu.pages.dev
+- Backend URL: https://geosentinel-api.fly.dev
 - Demo video: _add after recording_
