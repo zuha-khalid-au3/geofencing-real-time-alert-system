@@ -1,5 +1,6 @@
 backend/data/
 frontend/node_modules/
 frontend/dist/
+.wrangler/
 .env
 .DS_Store
