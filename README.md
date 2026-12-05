@@ -5,20 +5,20 @@ An original full-stack implementation of the MapUp geofencing assessment. GeoSen
 ## Stack
 
 - Go 1.22 standard-library backend with persistent JSON storage
-- React + Vite frontend
+- React + Vite frontend with **Leaflet** interactive map
 - Server-Sent Events for real-time alerts at `/ws/alerts`
 - Docker and Docker Compose
 
 ## Features
 
-- Create and filter geofences with validated closed polygons
-- Register vehicles and push timestamped locations
-- Point-in-polygon detection and entry/exit transition tracking
+- Draw geofences on the map (click vertices) or use coordinate fallback
+- Click the map to set vehicle locations; markers and polygons update live
+- Category filter for geofences; point-in-polygon entry/exit tracking
 - Vehicle-specific or global alert rules for entry, exit, or both
-- Live alert feed with vehicle, zone, event, location, and timestamp
-- Violation history with vehicle and geofence filters
+- Live alert feed with zone highlight on the map
+- Violation history with vehicle, geofence, date range, and pagination
 - `time_ns` on every JSON API response
-- Responsive dashboard and reproducible local/Docker setup
+- Bonus: location rate limiting (30/min/vehicle), optional `API_KEY` auth, list pagination, unit tests
 
 ## Start
 

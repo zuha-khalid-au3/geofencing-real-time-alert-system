@@ -2,9 +2,15 @@
 
 ## What this solution does
 
-GeoSentinel is a full-stack geofencing and real-time vehicle alert system. The Go API accepts closed polygon geofences and registered vehicles, evaluates each location update with a point-in-polygon algorithm, detects entry/exit transitions, persists records to a JSON data file, and publishes matching events to connected clients through Server-Sent Events (SSE) at the required `/ws/alerts` path. The React dashboard provides zone and vehicle management, location updates, an operational map view, rule configuration, live alert notifications, and violation history filters.
+GeoSentinel is a full-stack geofencing and real-time vehicle alert system. The Go API accepts closed polygon geofences and registered vehicles, evaluates each location update with a point-in-polygon algorithm, detects entry/exit transitions, persists records to a JSON data file, and publishes matching events to connected clients through Server-Sent Events (SSE) at the required `/ws/alerts` path. The React + Leaflet dashboard lets you draw geofences on the map, click to place vehicles, configure alert rules, watch live notifications, and filter violation history.
 
 SSE is used instead of WebSocket because the assignment explicitly allows alternative real-time delivery methods. The endpoint remains `/ws/alerts` for compatibility with the specification.
+
+### Bonus knobs
+
+- Location updates are rate-limited to **30 requests/minute per vehicle**
+- Set `API_KEY` on the backend (and matching `VITE_API_KEY` on the frontend) to require `X-API-Key` on API calls; leave unset for open local demos
+- List endpoints accept `limit` / `offset` pagination query params
 
 ## Prerequisites
 

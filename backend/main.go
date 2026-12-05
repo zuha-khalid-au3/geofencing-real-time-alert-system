@@ -70,10 +70,65 @@ type Store struct {
 	data        StoreData
 	path        string
 	subscribers map[chan []byte]struct{}
+	limiter     *rateLimiter
+}
+
+type rateLimiter struct {
+	mu   sync.Mutex
+	hits map[string][]time.Time
+}
+
+func newRateLimiter() *rateLimiter {
+	return &rateLimiter{hits: map[string][]time.Time{}}
+}
+
+func (rl *rateLimiter) allow(key string, max int, window time.Duration) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	now := time.Now()
+	cut := now.Add(-window)
+	prev := rl.hits[key]
+	kept := make([]time.Time, 0, len(prev)+1)
+	for _, t := range prev {
+		if t.After(cut) {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) >= max {
+		rl.hits[key] = kept
+		return false
+	}
+	rl.hits[key] = append(kept, now)
+	return true
+}
+
+func pageParams(r *http.Request, defaultLimit int) (limit, offset int) {
+	limit = defaultLimit
+	if n, e := strconv.Atoi(r.URL.Query().Get("limit")); e == nil && n > 0 {
+		limit = n
+		if limit > 500 {
+			limit = 500
+		}
+	}
+	if n, e := strconv.Atoi(r.URL.Query().Get("offset")); e == nil && n > 0 {
+		offset = n
+	}
+	return
+}
+
+func slicePage[T any](in []T, limit, offset int) []T {
+	if offset >= len(in) {
+		return []T{}
+	}
+	end := offset + limit
+	if end > len(in) {
+		end = len(in)
+	}
+	return in[offset:end]
 }
 
 func NewStore(path string) *Store {
-	s := &Store{path: path, subscribers: map[chan []byte]struct{}{}}
+	s := &Store{path: path, subscribers: map[chan []byte]struct{}{}, limiter: newRateLimiter()}
 	s.load()
 	return s
 }
@@ -125,10 +180,30 @@ func cors(next http.Handler) http.Handler {
 		if w.Header().Get("Access-Control-Allow-Origin") == "" {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		}
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-API-Key")
 		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(204)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// Optional API-key auth (bonus). Enabled only when API_KEY is set.
+func apiKeyAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := os.Getenv("API_KEY")
+		if key == "" || r.URL.Path == "/health" || r.URL.Path == "/ws/alerts" || r.Method == "OPTIONS" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		got := r.Header.Get("X-API-Key")
+		if got == "" {
+			got = r.URL.Query().Get("api_key")
+		}
+		if got != key {
+			jsonResponse(w, 401, time.Now(), map[string]any{"error": "invalid or missing API key"})
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -190,7 +265,8 @@ func (s *Store) geofences(w http.ResponseWriter, r *http.Request) {
 			out = append(out, g)
 		}
 	}
-	jsonResponse(w, 200, start, map[string]any{"geofences": out})
+	limit, offset := pageParams(r, 100)
+	jsonResponse(w, 200, start, map[string]any{"geofences": slicePage(out, limit, offset), "total_count": len(out)})
 }
 func (s *Store) createGeofence(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
@@ -219,7 +295,8 @@ func (s *Store) vehicles(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	jsonResponse(w, 200, start, map[string]any{"vehicles": s.data.Vehicles})
+	limit, offset := pageParams(r, 100)
+	jsonResponse(w, 200, start, map[string]any{"vehicles": slicePage(s.data.Vehicles, limit, offset), "total_count": len(s.data.Vehicles)})
 }
 func (s *Store) createVehicle(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
@@ -256,6 +333,10 @@ func (s *Store) location(w http.ResponseWriter, r *http.Request) {
 	}
 	if decode(r, &in) != nil || in.VehicleID == "" || in.Latitude < -90 || in.Latitude > 90 || in.Longitude < -180 || in.Longitude > 180 || in.Timestamp.IsZero() {
 		jsonResponse(w, 400, start, map[string]any{"error": "vehicle_id, valid coordinates and ISO timestamp are required"})
+		return
+	}
+	if !s.limiter.allow("loc:"+in.VehicleID, 30, time.Minute) {
+		jsonResponse(w, 429, start, map[string]any{"error": "rate limit exceeded for location updates (30/min per vehicle)"})
 		return
 	}
 	s.mu.Lock()
@@ -375,21 +456,16 @@ func (s *Store) alerts(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, m)
 	}
-	jsonResponse(w, 200, start, map[string]any{"alerts": out})
+	limit, offset := pageParams(r, 100)
+	jsonResponse(w, 200, start, map[string]any{"alerts": slicePage(out, limit, offset), "total_count": len(out)})
 }
 func (s *Store) history(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	limit := 50
-	if n, e := strconv.Atoi(r.URL.Query().Get("limit")); e == nil && n > 0 {
-		if n > 500 {
-			n = 500
-		}
-		limit = n
-	}
-	out := []Violation{}
-	for i := len(s.data.Violations) - 1; i >= 0 && len(out) < limit; i-- {
+	limit, offset := pageParams(r, 50)
+	filtered := []Violation{}
+	for i := len(s.data.Violations) - 1; i >= 0; i-- {
 		v := s.data.Violations[i]
 		if q := r.URL.Query().Get("vehicle_id"); q != "" && q != v.VehicleID {
 			continue
@@ -409,9 +485,9 @@ func (s *Store) history(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 		}
-		out = append(out, v)
+		filtered = append(filtered, v)
 	}
-	jsonResponse(w, 200, start, map[string]any{"violations": out, "total_count": len(s.data.Violations)})
+	jsonResponse(w, 200, start, map[string]any{"violations": slicePage(filtered, limit, offset), "total_count": len(filtered)})
 }
 func (s *Store) sse(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -483,5 +559,5 @@ func main() {
 		port = "8080"
 	}
 	log.Printf("geofencing backend listening on :%s", port)
-	log.Fatal(http.ListenAndServe(":"+port, cors(mux)))
+	log.Fatal(http.ListenAndServe(":"+port, cors(apiKeyAuth(mux))))
 }
