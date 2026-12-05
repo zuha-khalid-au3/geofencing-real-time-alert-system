@@ -1,0 +1,22 @@
+services:
+  backend:
+    build: ./backend
+    environment:
+      PORT: 8080
+      DATA_FILE: /app/data/store.json
+      FRONTEND_URL: http://localhost:5173
+    volumes:
+      - geofencing-data:/app/data
+    ports:
+      - "8080:8080"
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: http://localhost:8080
+    depends_on:
+      - backend
+    ports:
+      - "5173:80"
+volumes:
+  geofencing-data:
