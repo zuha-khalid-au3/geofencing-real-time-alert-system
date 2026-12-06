@@ -6,7 +6,6 @@ primary_region = "sin"
 
 [env]
   PORT = "8080"
-  DATA_FILE = "/data/store.json"
 
 [http_service]
   internal_port = 8080
@@ -18,8 +17,4 @@ primary_region = "sin"
 
 [[vm]]
   size = "shared-cpu-1x"
-  memory = "256mb"
-
-[mounts]
-  source = "geosentinel_data"
-  destination = "/data"
+  memory = "512mb"

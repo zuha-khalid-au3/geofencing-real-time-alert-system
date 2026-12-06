@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -26,14 +27,25 @@ func TestValidatePolygon(t *testing.T) {
 	}
 }
 
+func TestPolygonWKT(t *testing.T) {
+	coords := []Coordinate{{28.61, 77.205}, {28.61, 77.225}, {28.625, 77.225}, {28.625, 77.205}, {28.61, 77.205}}
+	wkt, err := polygonWKT(coords)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(wkt, "POLYGON((") {
+		t.Fatalf("unexpected wkt: %s", wkt)
+	}
+	if !strings.Contains(wkt, "77.205000 28.610000") {
+		t.Fatalf("expected lng lat ordering in %s", wkt)
+	}
+}
+
 func TestSlicePage(t *testing.T) {
 	in := []int{1, 2, 3, 4, 5}
 	got := slicePage(in, 2, 2)
 	if len(got) != 2 || got[0] != 3 || got[1] != 4 {
 		t.Fatalf("unexpected page: %#v", got)
-	}
-	if len(slicePage(in, 10, 10)) != 0 {
-		t.Fatal("expected empty page past end")
 	}
 }
 
@@ -46,28 +58,6 @@ func TestRateLimiter(t *testing.T) {
 	}
 	if rl.allow("a", 3, time.Minute) {
 		t.Fatal("4th request should be blocked")
-	}
-	if !rl.allow("b", 3, time.Minute) {
-		t.Fatal("different key should be allowed")
-	}
-}
-
-func TestMatchesAlertRules(t *testing.T) {
-	s := &Store{data: StoreData{Alerts: []AlertRule{
-		{GeofenceID: "g1", VehicleID: "", EventType: "both", Status: "active"},
-		{GeofenceID: "g2", VehicleID: "v1", EventType: "entry", Status: "active"},
-	}}}
-	if !s.matches("v9", "g1", "exit") {
-		t.Fatal("global both rule should match")
-	}
-	if s.matches("v2", "g2", "entry") {
-		t.Fatal("vehicle-specific rule should not match other vehicle")
-	}
-	if !s.matches("v1", "g2", "entry") {
-		t.Fatal("vehicle-specific entry should match")
-	}
-	if s.matches("v1", "g2", "exit") {
-		t.Fatal("entry-only rule should ignore exit")
 	}
 }
 

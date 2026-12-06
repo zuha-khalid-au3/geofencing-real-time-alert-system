@@ -2,7 +2,7 @@
 
 ## What this solution does
 
-GeoSentinel is a full-stack geofencing and real-time vehicle alert system. The Go API accepts closed polygon geofences and registered vehicles, evaluates each location update with a point-in-polygon algorithm, detects entry/exit transitions, persists records to a JSON data file, and publishes matching events to connected clients through Server-Sent Events (SSE) at the required `/ws/alerts` path. The React + Leaflet dashboard lets you draw geofences on the map, click to place vehicles, configure alert rules, watch live notifications, and filter violation history.
+GeoSentinel is a full-stack geofencing and real-time vehicle alert system. The Go API accepts closed polygon geofences and registered vehicles, evaluates each location update with **PostGIS** (`ST_Covers` on geography polygons), detects entry/exit transitions, persists everything in PostgreSQL, and publishes matching events to connected clients through Server-Sent Events (SSE) at the required `/ws/alerts` path. The React + Leaflet dashboard lets you draw geofences on the map, click to place vehicles, configure alert rules, watch live notifications, and filter violation history.
 
 SSE is used instead of WebSocket because the assignment explicitly allows alternative real-time delivery methods. The endpoint remains `/ws/alerts` for compatibility with the specification.
 
@@ -14,26 +14,30 @@ SSE is used instead of WebSocket because the assignment explicitly allows altern
 
 ## Prerequisites
 
-- macOS with Docker Desktop, or Go 1.22 and Node.js 20+
+- macOS with Docker Desktop (recommended), or Go 1.22+, Node.js 20+, and a local PostGIS instance
 - Git
 
-## Run locally on macOS without Docker
+## Run locally on macOS without full Compose
 
 ```bash
 git clone <your-private-repository-url>
 cd Geofencing-Real-time-Alert-System
 
-# Terminal 1
-cd backend
-go run .
+# Terminal 1 — PostGIS only
+docker compose up -d db
 
 # Terminal 2
+cd backend
+# default: postgres://geosentinel:geosentinel@localhost:5433/geosentinel?sslmode=disable
+go run .
+
+# Terminal 3
 cd frontend
 npm install
 npm run dev
 ```
 
-Open <http://localhost:5173>. The backend runs at <http://localhost:8080>. Data is stored in `backend/data/store.json`, which is intentionally ignored from Git so local state is not committed.
+Open <http://localhost:5173>. The backend runs at <http://localhost:8080>. Schema is applied automatically on startup (`CREATE EXTENSION postgis` + tables). Override with `DATABASE_URL` if needed.
 
 ## Run with Docker Compose
 
@@ -41,7 +45,7 @@ Open <http://localhost:5173>. The backend runs at <http://localhost:8080>. Data 
 docker compose up --build
 ```
 
-Open <http://localhost:5173>. Stop with `docker compose down`; the named `geofencing-data` volume keeps data between restarts. Remove it only when you want a clean demo: `docker compose down -v`.
+Open <http://localhost:5173>. Stop with `docker compose down`; the named `postgis-data` volume keeps data between restarts. Remove it only when you want a clean demo: `docker compose down -v`.
 
 ## API quick test
 
@@ -72,13 +76,13 @@ Every JSON API response includes `time_ns`, measured from the beginning of the h
 4. In the Vehicles tab, push a location inside the displayed zone. The alert should arrive in the Overview live feed immediately.
 5. Push a location outside the zone. The exit alert should appear.
 6. Open Violation History and filter by the vehicle or geofence.
-7. Show the terminal running `docker compose up --build` and briefly walk through `backend/main.go`, the point-in-polygon function, the transition state, and the SSE broadcaster.
+7. Show the terminal running `docker compose up --build` and briefly walk through `backend/main.go` / `schema.sql`, the PostGIS `ST_Covers` query, vehicle zone state, and the SSE broadcaster.
 
 ## Production deployment handoff
 
-- **Backend:** build and push `backend/Dockerfile` to Docker Hub, then deploy the image on Render, Railway, Fly.io, or another Docker host. Set `PORT`, `DATA_FILE`, `FRONTEND_URL`, and attach persistent storage for `/app/data`.
-- **Frontend:** deploy the `frontend` directory on Vercel, Netlify, or Cloudflare Pages. Set `VITE_API_URL` to the deployed backend base URL, rebuild, and confirm that the backend CORS origin allows the frontend URL.
-- **Repository:** keep the repository private and add the assessment reviewers as collaborators. Do not commit `.env`, tokens, or local data.
+- **Backend:** deploy `backend/` on Fly.io (or similar). Set `PORT`, `FRONTEND_URL`, and `DATABASE_URL` pointing at a PostGIS-enabled Postgres (Fly Postgres has the `postgis` extension). Schema migrates on boot.
+- **Frontend:** deploy the `frontend` directory on Cloudflare Pages (or Vercel/Netlify). Set `VITE_API_URL` to the deployed backend base URL, rebuild, and confirm that the backend CORS origin allows the frontend URL.
+- **Repository:** keep the repository private. Do not commit `.env`, tokens, or DB passwords.
 - **Submission form:** provide the private GitHub URL, Docker Hub image URL, deployed frontend URL, deployed backend URL, unlisted recording URL, and a ZIP generated from the repository excluding `.git`, `node_modules`, and runtime data.
 
 ## Create the code ZIP

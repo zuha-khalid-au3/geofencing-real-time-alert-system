@@ -1,17 +1,20 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 type Coordinate [2]float64
@@ -58,17 +61,10 @@ type Violation struct {
 	Longitude     float64   `json:"longitude"`
 	Timestamp     time.Time `json:"timestamp"`
 }
-type StoreData struct {
-	Geofences  []Geofence                 `json:"geofences"`
-	Vehicles   []Vehicle                  `json:"vehicles"`
-	Alerts     []AlertRule                `json:"alerts"`
-	Violations []Violation                `json:"violations"`
-	Inside     map[string]map[string]bool `json:"inside"`
-}
+
 type Store struct {
-	mu          sync.RWMutex
-	data        StoreData
-	path        string
+	db          *sql.DB
+	mu          sync.Mutex
 	subscribers map[chan []byte]struct{}
 	limiter     *rateLimiter
 }
@@ -127,31 +123,107 @@ func slicePage[T any](in []T, limit, offset int) []T {
 	return in[offset:end]
 }
 
-func NewStore(path string) *Store {
-	s := &Store{path: path, subscribers: map[chan []byte]struct{}{}, limiter: newRateLimiter()}
-	s.load()
-	return s
-}
-func (s *Store) load() {
-	s.data.Inside = map[string]map[string]bool{}
-	b, e := os.ReadFile(s.path)
-	if e == nil {
-		_ = json.Unmarshal(b, &s.data)
-		if s.data.Inside == nil {
-			s.data.Inside = map[string]map[string]bool{}
+const schemaSQL = `
+CREATE EXTENSION IF NOT EXISTS postgis;
+CREATE TABLE IF NOT EXISTS geofences (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  category TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  coordinates JSONB NOT NULL,
+  geom geography(Polygon, 4326) NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS vehicles (
+  id TEXT PRIMARY KEY,
+  vehicle_number TEXT NOT NULL UNIQUE,
+  driver_name TEXT NOT NULL,
+  vehicle_type TEXT NOT NULL,
+  phone TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  current_lat DOUBLE PRECISION,
+  current_lng DOUBLE PRECISION,
+  current_ts TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS alert_rules (
+  alert_id TEXT PRIMARY KEY,
+  geofence_id TEXT NOT NULL REFERENCES geofences(id),
+  vehicle_id TEXT NOT NULL DEFAULT '',
+  event_type TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS violations (
+  id TEXT PRIMARY KEY,
+  vehicle_id TEXT NOT NULL,
+  vehicle_number TEXT NOT NULL,
+  geofence_id TEXT NOT NULL,
+  geofence_name TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  latitude DOUBLE PRECISION NOT NULL,
+  longitude DOUBLE PRECISION NOT NULL,
+  ts TIMESTAMPTZ NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vehicle_zone_state (
+  vehicle_id TEXT NOT NULL,
+  geofence_id TEXT NOT NULL REFERENCES geofences(id) ON DELETE CASCADE,
+  inside BOOLEAN NOT NULL DEFAULT FALSE,
+  PRIMARY KEY (vehicle_id, geofence_id)
+);
+CREATE INDEX IF NOT EXISTS geofences_geom_gix ON geofences USING GIST (geom);
+CREATE INDEX IF NOT EXISTS geofences_category_idx ON geofences (category);
+CREATE INDEX IF NOT EXISTS violations_ts_idx ON violations (ts DESC);
+CREATE INDEX IF NOT EXISTS violations_vehicle_idx ON violations (vehicle_id);
+CREATE INDEX IF NOT EXISTS violations_geofence_idx ON violations (geofence_id);
+CREATE INDEX IF NOT EXISTS alert_rules_geofence_idx ON alert_rules (geofence_id);
+CREATE INDEX IF NOT EXISTS alert_rules_vehicle_idx ON alert_rules (vehicle_id);
+`
+
+func openDB(url string) (*sql.DB, error) {
+	db, err := sql.Open("pgx", url)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(10)
+	db.SetMaxIdleConns(5)
+	db.SetConnMaxLifetime(time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for i := 0; i < 30; i++ {
+		if err = db.PingContext(ctx); err == nil {
+			break
 		}
+		time.Sleep(time.Second)
 	}
-}
-func (s *Store) save() {
-	_ = os.MkdirAll(filepath.Dir(s.path), 0755)
-	b, _ := json.MarshalIndent(s.data, "", "  ")
-	tmp := s.path + ".tmp"
-	if os.WriteFile(tmp, b, 0644) == nil {
-		_ = os.Rename(tmp, s.path)
+	if err != nil {
+		return nil, fmt.Errorf("database ping: %w", err)
 	}
+	if _, err = db.ExecContext(ctx, schemaSQL); err != nil {
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	return db, nil
 }
+
+func NewStore(db *sql.DB) *Store {
+	return &Store{db: db, subscribers: map[chan []byte]struct{}{}, limiter: newRateLimiter()}
+}
+
 func (s *Store) next(prefix string) string {
 	return fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
+}
+
+// polygonWKT builds WKT POLYGON((lng lat, ...)) from assignment [lat,lng] rings.
+func polygonWKT(coords []Coordinate) (string, error) {
+	if err := validatePolygon(coords); err != nil {
+		return "", err
+	}
+	parts := make([]string, 0, len(coords))
+	for _, c := range coords {
+		parts = append(parts, fmt.Sprintf("%f %f", c[1], c[0])) // lng lat
+	}
+	return "POLYGON((" + strings.Join(parts, ",") + "))", nil
 }
 
 func jsonResponse(w http.ResponseWriter, status int, start time.Time, payload map[string]any) {
@@ -164,15 +236,6 @@ func decode(r *http.Request, v any) error {
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
 	return d.Decode(v)
-}
-func method(next http.Handler, m string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != m {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -190,7 +253,6 @@ func cors(next http.Handler) http.Handler {
 	})
 }
 
-// Optional API-key auth (bonus). Enabled only when API_KEY is set.
 func apiKeyAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		key := os.Getenv("API_KEY")
@@ -221,6 +283,8 @@ func validatePolygon(c []Coordinate) error {
 	}
 	return nil
 }
+
+// pointInPolygon kept for unit tests / fallback; runtime detection uses PostGIS ST_Covers.
 func pointInPolygon(lat, lon float64, poly []Coordinate) bool {
 	inside := false
 	for i, j := 0, len(poly)-1; i < len(poly); j, i = i, i+1 {
@@ -233,16 +297,16 @@ func pointInPolygon(lat, lon float64, poly []Coordinate) bool {
 	}
 	return inside
 }
-func (s *Store) matches(vid, gid, event string) bool {
-	for _, a := range s.data.Alerts {
-		if a.Status == "active" && a.GeofenceID == gid && (a.VehicleID == "" || a.VehicleID == vid) && (a.EventType == event || a.EventType == "both") {
-			return true
-		}
-	}
-	return false
-}
+
 func (s *Store) broadcast(v Violation, veh Vehicle, geo Geofence) {
-	msg, _ := json.Marshal(map[string]any{"event_id": v.ID, "event_type": v.EventType, "timestamp": v.Timestamp, "vehicle": map[string]string{"vehicle_id": veh.ID, "vehicle_number": veh.VehicleNumber, "driver_name": veh.DriverName}, "geofence": map[string]string{"geofence_id": geo.ID, "geofence_name": geo.Name, "category": geo.Category}, "location": map[string]float64{"latitude": v.Latitude, "longitude": v.Longitude}})
+	msg, _ := json.Marshal(map[string]any{
+		"event_id": v.ID, "event_type": v.EventType, "timestamp": v.Timestamp,
+		"vehicle":  map[string]string{"vehicle_id": veh.ID, "vehicle_number": veh.VehicleNumber, "driver_name": veh.DriverName},
+		"geofence": map[string]string{"geofence_id": geo.ID, "geofence_name": geo.Name, "category": geo.Category},
+		"location": map[string]float64{"latitude": v.Latitude, "longitude": v.Longitude},
+	})
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for ch := range s.subscribers {
 		select {
 		case ch <- msg:
@@ -251,23 +315,46 @@ func (s *Store) broadcast(v Violation, veh Vehicle, geo Geofence) {
 	}
 }
 
+func scanGeofence(row interface{ Scan(dest ...any) error }) (Geofence, error) {
+	var g Geofence
+	var raw []byte
+	err := row.Scan(&g.ID, &g.Name, &g.Description, &g.Category, &g.Status, &raw, &g.CreatedAt)
+	if err != nil {
+		return g, err
+	}
+	_ = json.Unmarshal(raw, &g.Coordinates)
+	return g, nil
+}
+
 func (s *Store) geofences(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if r.Method == "POST" {
+	category := r.URL.Query().Get("category")
+	q := `SELECT id, name, description, category, status, coordinates, created_at FROM geofences`
+	args := []any{}
+	if category != "" {
+		q += ` WHERE category = $1`
+		args = append(args, category)
+	}
+	q += ` ORDER BY created_at ASC`
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
 		return
 	}
-	category := r.URL.Query().Get("category")
+	defer rows.Close()
 	out := []Geofence{}
-	for _, g := range s.data.Geofences {
-		if category == "" || g.Category == category {
-			out = append(out, g)
+	for rows.Next() {
+		g, err := scanGeofence(rows)
+		if err != nil {
+			jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+			return
 		}
+		out = append(out, g)
 	}
 	limit, offset := pageParams(r, 100)
 	jsonResponse(w, 200, start, map[string]any{"geofences": slicePage(out, limit, offset), "total_count": len(out)})
 }
+
 func (s *Store) createGeofence(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	var in struct {
@@ -280,24 +367,53 @@ func (s *Store) createGeofence(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, 400, start, map[string]any{"error": "name, category and coordinates are required"})
 		return
 	}
-	if err := validatePolygon(in.Coordinates); err != nil {
+	wkt, err := polygonWKT(in.Coordinates)
+	if err != nil {
 		jsonResponse(w, 400, start, map[string]any{"error": err.Error()})
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	g := Geofence{ID: s.next("geo"), Name: in.Name, Description: in.Description, Coordinates: in.Coordinates, Category: in.Category, Status: "active", CreatedAt: time.Now().UTC()}
-	s.data.Geofences = append(s.data.Geofences, g)
-	s.save()
-	jsonResponse(w, 201, start, map[string]any{"id": g.ID, "name": g.Name, "status": g.Status})
+	coordsJSON, _ := json.Marshal(in.Coordinates)
+	id := s.next("geo")
+	_, err = s.db.Exec(`
+		INSERT INTO geofences (id, name, description, category, status, coordinates, geom, created_at)
+		VALUES ($1,$2,$3,$4,'active',$5::jsonb, ST_GeogFromText('SRID=4326;' || $6), NOW())`,
+		id, in.Name, in.Description, in.Category, string(coordsJSON), wkt)
+	if err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
+	}
+	jsonResponse(w, 201, start, map[string]any{"id": id, "name": in.Name, "status": "active"})
 }
+
 func (s *Store) vehicles(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	rows, err := s.db.Query(`
+		SELECT id, vehicle_number, driver_name, vehicle_type, phone, status, created_at,
+		       current_lat, current_lng, current_ts
+		FROM vehicles ORDER BY created_at ASC`)
+	if err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+	out := []Vehicle{}
+	for rows.Next() {
+		var v Vehicle
+		var lat, lng sql.NullFloat64
+		var ts sql.NullTime
+		if err := rows.Scan(&v.ID, &v.VehicleNumber, &v.DriverName, &v.VehicleType, &v.Phone, &v.Status, &v.CreatedAt, &lat, &lng, &ts); err != nil {
+			jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+			return
+		}
+		if lat.Valid && lng.Valid && ts.Valid {
+			v.CurrentLocation = &Location{Latitude: lat.Float64, Longitude: lng.Float64, Timestamp: ts.Time}
+		}
+		out = append(out, v)
+	}
 	limit, offset := pageParams(r, 100)
-	jsonResponse(w, 200, start, map[string]any{"vehicles": slicePage(s.data.Vehicles, limit, offset), "total_count": len(s.data.Vehicles)})
+	jsonResponse(w, 200, start, map[string]any{"vehicles": slicePage(out, limit, offset), "total_count": len(out)})
 }
+
 func (s *Store) createVehicle(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	var in struct {
@@ -310,19 +426,32 @@ func (s *Store) createVehicle(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, 400, start, map[string]any{"error": "vehicle_number, driver_name, vehicle_type and phone are required"})
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, v := range s.data.Vehicles {
-		if v.VehicleNumber == in.VehicleNumber {
+	id := s.next("veh")
+	_, err := s.db.Exec(`
+		INSERT INTO vehicles (id, vehicle_number, driver_name, vehicle_type, phone, status, created_at)
+		VALUES ($1,$2,$3,$4,$5,'active',NOW())`,
+		id, in.VehicleNumber, in.DriverName, in.VehicleType, in.Phone)
+	if err != nil {
+		if strings.Contains(err.Error(), "vehicles_vehicle_number_key") || strings.Contains(err.Error(), "duplicate") {
 			jsonResponse(w, 409, start, map[string]any{"error": "vehicle number already exists"})
 			return
 		}
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
 	}
-	v := Vehicle{ID: s.next("veh"), VehicleNumber: in.VehicleNumber, DriverName: in.DriverName, VehicleType: in.VehicleType, Phone: in.Phone, Status: "active", CreatedAt: time.Now().UTC()}
-	s.data.Vehicles = append(s.data.Vehicles, v)
-	s.save()
-	jsonResponse(w, 201, start, map[string]any{"id": v.ID, "vehicle_number": v.VehicleNumber, "status": v.Status})
+	jsonResponse(w, 201, start, map[string]any{"id": id, "vehicle_number": in.VehicleNumber, "status": "active"})
 }
+
+func (s *Store) matches(ctx context.Context, vid, gid, event string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM alert_rules
+		WHERE status = 'active' AND geofence_id = $1
+		  AND (vehicle_id = '' OR vehicle_id = $2)
+		  AND (event_type = $3 OR event_type = 'both')`, gid, vid, event).Scan(&n)
+	return n > 0, err
+}
+
 func (s *Store) location(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	var in struct {
@@ -339,72 +468,173 @@ func (s *Store) location(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, 429, start, map[string]any{"error": "rate limit exceeded for location updates (30/min per vehicle)"})
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var veh *Vehicle
-	for i := range s.data.Vehicles {
-		if s.data.Vehicles[i].ID == in.VehicleID {
-			veh = &s.data.Vehicles[i]
-			break
-		}
+
+	ctx := r.Context()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
 	}
-	if veh == nil {
+	defer tx.Rollback()
+
+	var veh Vehicle
+	err = tx.QueryRowContext(ctx, `
+		SELECT id, vehicle_number, driver_name, vehicle_type, phone, status, created_at
+		FROM vehicles WHERE id = $1 FOR UPDATE`, in.VehicleID).
+		Scan(&veh.ID, &veh.VehicleNumber, &veh.DriverName, &veh.VehicleType, &veh.Phone, &veh.Status, &veh.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
 		jsonResponse(w, 404, start, map[string]any{"error": "vehicle not found"})
 		return
 	}
-	if s.data.Inside[in.VehicleID] == nil {
-		s.data.Inside[in.VehicleID] = map[string]bool{}
+	if err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
 	}
+
+	// PostGIS: which geofences cover this point?
+	rows, err := tx.QueryContext(ctx, `
+		SELECT g.id, g.name, g.category, g.description, g.status, g.coordinates, g.created_at,
+		       ST_Covers(g.geom, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography) AS inside,
+		       COALESCE(s.inside, FALSE) AS was_inside
+		FROM geofences g
+		LEFT JOIN vehicle_zone_state s ON s.geofence_id = g.id AND s.vehicle_id = $3
+		WHERE g.status = 'active'`, in.Longitude, in.Latitude, in.VehicleID)
+	if err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+
 	current := []map[string]string{}
-	for _, g := range s.data.Geofences {
-		inside := pointInPolygon(in.Latitude, in.Longitude, g.Coordinates)
+	type hit struct {
+		g      Geofence
+		inside bool
+		was    bool
+	}
+	var hits []hit
+	for rows.Next() {
+		var g Geofence
+		var raw []byte
+		var inside, was bool
+		if err := rows.Scan(&g.ID, &g.Name, &g.Category, &g.Description, &g.Status, &raw, &g.CreatedAt, &inside, &was); err != nil {
+			jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+			return
+		}
+		_ = json.Unmarshal(raw, &g.Coordinates)
+		hits = append(hits, hit{g: g, inside: inside, was: was})
 		if inside {
 			current = append(current, map[string]string{"geofence_id": g.ID, "geofence_name": g.Name, "status": "inside"})
 		}
-		was := s.data.Inside[in.VehicleID][g.ID]
+	}
+	rows.Close()
+
+	type pendingAlert struct {
+		v   Violation
+		g   Geofence
+	}
+	var pending []pendingAlert
+	for _, h := range hits {
 		event := ""
-		if inside && !was {
+		if h.inside && !h.was {
 			event = "entry"
 		}
-		if !inside && was {
+		if !h.inside && h.was {
 			event = "exit"
 		}
-		if event != "" && s.matches(veh.ID, g.ID, event) {
-			v := Violation{ID: s.next("evt"), VehicleID: veh.ID, VehicleNumber: veh.VehicleNumber, GeofenceID: g.ID, GeofenceName: g.Name, EventType: event, Latitude: in.Latitude, Longitude: in.Longitude, Timestamp: in.Timestamp}
-			s.data.Violations = append(s.data.Violations, v)
-			go s.broadcast(v, *veh, g)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO vehicle_zone_state (vehicle_id, geofence_id, inside)
+			VALUES ($1,$2,$3)
+			ON CONFLICT (vehicle_id, geofence_id) DO UPDATE SET inside = EXCLUDED.inside`,
+			in.VehicleID, h.g.ID, h.inside); err != nil {
+			jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+			return
 		}
-		s.data.Inside[in.VehicleID][g.ID] = inside
+		if event == "" {
+			continue
+		}
+		ok, err := s.matches(ctx, veh.ID, h.g.ID, event)
+		if err != nil {
+			jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+			return
+		}
+		if !ok {
+			continue
+		}
+		v := Violation{
+			ID: s.next("evt"), VehicleID: veh.ID, VehicleNumber: veh.VehicleNumber,
+			GeofenceID: h.g.ID, GeofenceName: h.g.Name, EventType: event,
+			Latitude: in.Latitude, Longitude: in.Longitude, Timestamp: in.Timestamp,
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO violations (id, vehicle_id, vehicle_number, geofence_id, geofence_name, event_type, latitude, longitude, ts)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+			v.ID, v.VehicleID, v.VehicleNumber, v.GeofenceID, v.GeofenceName, v.EventType, v.Latitude, v.Longitude, v.Timestamp); err != nil {
+			jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+			return
+		}
+		pending = append(pending, pendingAlert{v: v, g: h.g})
 	}
-	veh.CurrentLocation = &Location{in.Latitude, in.Longitude, in.Timestamp}
-	s.save()
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE vehicles SET current_lat=$1, current_lng=$2, current_ts=$3 WHERE id=$4`,
+		in.Latitude, in.Longitude, in.Timestamp, in.VehicleID); err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
+	}
+	for _, p := range pending {
+		go s.broadcast(p.v, veh, p.g)
+	}
 	jsonResponse(w, 200, start, map[string]any{"vehicle_id": veh.ID, "location_updated": true, "current_geofences": current})
 }
+
 func (s *Store) vehicleLocation(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	id := strings.TrimPrefix(r.URL.Path, "/vehicles/location/")
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	for _, v := range s.data.Vehicles {
-		if v.ID == id {
-			cur := map[string]any{}
-			if v.CurrentLocation != nil {
-				cur = map[string]any{"latitude": v.CurrentLocation.Latitude, "longitude": v.CurrentLocation.Longitude, "timestamp": v.CurrentLocation.Timestamp}
-			}
-			gs := []map[string]string{}
-			if v.CurrentLocation != nil {
-				for _, g := range s.data.Geofences {
-					if pointInPolygon(v.CurrentLocation.Latitude, v.CurrentLocation.Longitude, g.Coordinates) {
-						gs = append(gs, map[string]string{"geofence_id": g.ID, "geofence_name": g.Name, "category": g.Category})
-					}
-				}
-			}
-			jsonResponse(w, 200, start, map[string]any{"vehicle_id": v.ID, "vehicle_number": v.VehicleNumber, "current_location": cur, "current_geofences": gs})
+	var v Vehicle
+	var lat, lng sql.NullFloat64
+	var ts sql.NullTime
+	err := s.db.QueryRow(`
+		SELECT id, vehicle_number, driver_name, vehicle_type, phone, status, created_at,
+		       current_lat, current_lng, current_ts
+		FROM vehicles WHERE id = $1`, id).
+		Scan(&v.ID, &v.VehicleNumber, &v.DriverName, &v.VehicleType, &v.Phone, &v.Status, &v.CreatedAt, &lat, &lng, &ts)
+	if errors.Is(err, sql.ErrNoRows) {
+		jsonResponse(w, 404, start, map[string]any{"error": "vehicle not found"})
+		return
+	}
+	if err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
+	}
+	cur := map[string]any{}
+	gs := []map[string]string{}
+	if lat.Valid && lng.Valid && ts.Valid {
+		cur = map[string]any{"latitude": lat.Float64, "longitude": lng.Float64, "timestamp": ts.Time}
+		rows, err := s.db.Query(`
+			SELECT id, name, category FROM geofences
+			WHERE status = 'active'
+			  AND ST_Covers(geom, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography)`, lng.Float64, lat.Float64)
+		if err != nil {
+			jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
 			return
 		}
+		defer rows.Close()
+		for rows.Next() {
+			var gid, name, cat string
+			if err := rows.Scan(&gid, &name, &cat); err != nil {
+				jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+				return
+			}
+			gs = append(gs, map[string]string{"geofence_id": gid, "geofence_name": name, "category": cat})
+		}
 	}
-	jsonResponse(w, 404, start, map[string]any{"error": "vehicle not found"})
+	jsonResponse(w, 200, start, map[string]any{"vehicle_id": v.ID, "vehicle_number": v.VehicleNumber, "current_location": cur, "current_geofences": gs})
 }
+
 func (s *Store) configure(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	var a AlertRule
@@ -412,83 +642,127 @@ func (s *Store) configure(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, 400, start, map[string]any{"error": "geofence_id and event_type (entry, exit, or both) are required"})
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	found := false
-	for _, g := range s.data.Geofences {
-		if g.ID == a.GeofenceID {
-			found = true
-		}
+	var exists bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM geofences WHERE id=$1)`, a.GeofenceID).Scan(&exists); err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
 	}
-	if !found {
+	if !exists {
 		jsonResponse(w, 404, start, map[string]any{"error": "geofence not found"})
 		return
 	}
 	a.AlertID = s.next("alert")
 	a.Status = "active"
 	a.CreatedAt = time.Now().UTC()
-	s.data.Alerts = append(s.data.Alerts, a)
-	s.save()
+	_, err := s.db.Exec(`
+		INSERT INTO alert_rules (alert_id, geofence_id, vehicle_id, event_type, status, created_at)
+		VALUES ($1,$2,$3,$4,'active',NOW())`, a.AlertID, a.GeofenceID, a.VehicleID, a.EventType)
+	if err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
+	}
 	jsonResponse(w, 201, start, map[string]any{"alert_id": a.AlertID, "geofence_id": a.GeofenceID, "vehicle_id": a.VehicleID, "event_type": a.EventType, "status": a.Status})
 }
+
 func (s *Store) alerts(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	rows, err := s.db.Query(`
+		SELECT a.alert_id, a.geofence_id, a.vehicle_id, a.event_type, a.status, a.created_at,
+		       g.name, COALESCE(v.vehicle_number, '')
+		FROM alert_rules a
+		JOIN geofences g ON g.id = a.geofence_id
+		LEFT JOIN vehicles v ON v.id = a.vehicle_id
+		ORDER BY a.created_at ASC`)
+	if err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
 	out := []map[string]any{}
-	for _, a := range s.data.Alerts {
-		if q := r.URL.Query().Get("geofence_id"); q != "" && q != a.GeofenceID {
+	gf := r.URL.Query().Get("geofence_id")
+	vf := r.URL.Query().Get("vehicle_id")
+	for rows.Next() {
+		var a AlertRule
+		var gname, vnum string
+		if err := rows.Scan(&a.AlertID, &a.GeofenceID, &a.VehicleID, &a.EventType, &a.Status, &a.CreatedAt, &gname, &vnum); err != nil {
+			jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+			return
+		}
+		if gf != "" && gf != a.GeofenceID {
 			continue
 		}
-		if q := r.URL.Query().Get("vehicle_id"); q != "" && q != a.VehicleID {
+		if vf != "" && vf != a.VehicleID {
 			continue
 		}
-		m := map[string]any{"alert_id": a.AlertID, "geofence_id": a.GeofenceID, "vehicle_id": a.VehicleID, "event_type": a.EventType, "status": a.Status, "created_at": a.CreatedAt}
-		for _, g := range s.data.Geofences {
-			if g.ID == a.GeofenceID {
-				m["geofence_name"] = g.Name
-			}
+		m := map[string]any{
+			"alert_id": a.AlertID, "geofence_id": a.GeofenceID, "vehicle_id": a.VehicleID,
+			"event_type": a.EventType, "status": a.Status, "created_at": a.CreatedAt, "geofence_name": gname,
 		}
-		for _, v := range s.data.Vehicles {
-			if v.ID == a.VehicleID {
-				m["vehicle_number"] = v.VehicleNumber
-			}
+		if vnum != "" {
+			m["vehicle_number"] = vnum
 		}
 		out = append(out, m)
 	}
 	limit, offset := pageParams(r, 100)
 	jsonResponse(w, 200, start, map[string]any{"alerts": slicePage(out, limit, offset), "total_count": len(out)})
 }
+
 func (s *Store) history(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	limit, offset := pageParams(r, 50)
-	filtered := []Violation{}
-	for i := len(s.data.Violations) - 1; i >= 0; i-- {
-		v := s.data.Violations[i]
-		if q := r.URL.Query().Get("vehicle_id"); q != "" && q != v.VehicleID {
-			continue
-		}
-		if q := r.URL.Query().Get("geofence_id"); q != "" && q != v.GeofenceID {
-			continue
-		}
-		if q := r.URL.Query().Get("start_date"); q != "" {
-			t, e := time.Parse(time.RFC3339, q)
-			if e == nil && v.Timestamp.Before(t) {
-				continue
-			}
-		}
-		if q := r.URL.Query().Get("end_date"); q != "" {
-			t, e := time.Parse(time.RFC3339, q)
-			if e == nil && v.Timestamp.After(t) {
-				continue
-			}
-		}
-		filtered = append(filtered, v)
+	q := `SELECT id, vehicle_id, vehicle_number, geofence_id, geofence_name, event_type, latitude, longitude, ts FROM violations WHERE 1=1`
+	args := []any{}
+	n := 1
+	if v := r.URL.Query().Get("vehicle_id"); v != "" {
+		q += fmt.Sprintf(` AND vehicle_id = $%d`, n)
+		args = append(args, v)
+		n++
 	}
-	jsonResponse(w, 200, start, map[string]any{"violations": slicePage(filtered, limit, offset), "total_count": len(filtered)})
+	if v := r.URL.Query().Get("geofence_id"); v != "" {
+		q += fmt.Sprintf(` AND geofence_id = $%d`, n)
+		args = append(args, v)
+		n++
+	}
+	if v := r.URL.Query().Get("start_date"); v != "" {
+		if t, e := time.Parse(time.RFC3339, v); e == nil {
+			q += fmt.Sprintf(` AND ts >= $%d`, n)
+			args = append(args, t)
+			n++
+		}
+	}
+	if v := r.URL.Query().Get("end_date"); v != "" {
+		if t, e := time.Parse(time.RFC3339, v); e == nil {
+			q += fmt.Sprintf(` AND ts <= $%d`, n)
+			args = append(args, t)
+			n++
+		}
+	}
+	countQ := "SELECT COUNT(1) FROM (" + q + ") c"
+	var total int
+	if err := s.db.QueryRow(countQ, args...).Scan(&total); err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
+	}
+	q += fmt.Sprintf(` ORDER BY ts DESC LIMIT $%d OFFSET $%d`, n, n+1)
+	args = append(args, limit, offset)
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+		return
+	}
+	defer rows.Close()
+	out := []Violation{}
+	for rows.Next() {
+		var v Violation
+		if err := rows.Scan(&v.ID, &v.VehicleID, &v.VehicleNumber, &v.GeofenceID, &v.GeofenceName, &v.EventType, &v.Latitude, &v.Longitude, &v.Timestamp); err != nil {
+			jsonResponse(w, 500, start, map[string]any{"error": err.Error()})
+			return
+		}
+		out = append(out, v)
+	}
+	jsonResponse(w, 200, start, map[string]any{"violations": out, "total_count": total})
 }
+
 func (s *Store) sse(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -514,15 +788,27 @@ func (s *Store) sse(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+
 func main() {
-	dataPath := os.Getenv("DATA_FILE")
-	if dataPath == "" {
-		dataPath = "./data/store.json"
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dbURL = "postgres://geosentinel:geosentinel@localhost:5433/geosentinel?sslmode=disable"
 	}
-	s := NewStore(dataPath)
+	db, err := openDB(dbURL)
+	if err != nil {
+		log.Fatalf("database: %v", err)
+	}
+	defer db.Close()
+	s := NewStore(db)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		jsonResponse(w, 200, time.Now(), map[string]any{"status": "ok"})
+		status := "ok"
+		code := 200
+		if err := db.Ping(); err != nil {
+			status = "degraded"
+			code = 503
+		}
+		jsonResponse(w, code, time.Now(), map[string]any{"status": status, "db": "postgis"})
 	})
 	mux.HandleFunc("/geofences", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == "POST" {
@@ -558,6 +844,6 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
-	log.Printf("geofencing backend listening on :%s", port)
+	log.Printf("geofencing backend listening on :%s (PostGIS)", port)
 	log.Fatal(http.ListenAndServe(":"+port, cors(apiKeyAuth(mux))))
 }
