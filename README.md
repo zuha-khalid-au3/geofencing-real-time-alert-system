@@ -4,10 +4,30 @@ An original full-stack implementation of the MapUp geofencing assessment. GeoSen
 
 ## Stack
 
-- Go backend with **PostgreSQL + PostGIS** (`ST_Covers` for containment)
-- React + Vite frontend with **Leaflet** interactive map
+- Go backend (`cmd/server` + `internal/{models,geo,db,store,httpapi}`) with **PostgreSQL + PostGIS** (`ST_Covers`)
+- React + Vite frontend (`src/{api,components,features,map}`) with **Leaflet**
 - Server-Sent Events for real-time alerts at `/ws/alerts`
 - Docker Compose (PostGIS on host port `5433`)
+
+## Project layout
+
+```
+backend/
+  cmd/server/          # process entrypoint
+  internal/
+    models/            # domain types
+    geo/               # polygon validation / WKT
+    db/                # Postgres open + embedded schema.sql
+    store/             # PostGIS queries, transitions, SSE
+    httpapi/           # routes + middleware
+    httpx/             # JSON helpers, pagination
+frontend/src/
+  api/                 # fetch client
+  components/          # shared UI
+  features/            # vehicles, alerts, history forms
+  map/                 # Leaflet MapBoard
+  App.jsx              # tabs + state
+```
 
 ## Features
 

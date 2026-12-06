@@ -29,7 +29,7 @@ docker compose up -d db
 # Terminal 2
 cd backend
 # default: postgres://geosentinel:geosentinel@localhost:5433/geosentinel?sslmode=disable
-go run .
+go run ./cmd/server
 
 # Terminal 3
 cd frontend
@@ -76,7 +76,7 @@ Every JSON API response includes `time_ns`, measured from the beginning of the h
 4. In the Vehicles tab, push a location inside the displayed zone. The alert should arrive in the Overview live feed immediately.
 5. Push a location outside the zone. The exit alert should appear.
 6. Open Violation History and filter by the vehicle or geofence.
-7. Show the terminal running `docker compose up --build` and briefly walk through `backend/main.go` / `schema.sql`, the PostGIS `ST_Covers` query, vehicle zone state, and the SSE broadcaster.
+7. Show the terminal running `docker compose up --build` and briefly walk through `backend/internal/store/location.go` / `db/schema.sql`, the PostGIS `ST_Covers` query, vehicle zone state, and the SSE broadcaster.
 
 ## Production deployment handoff
 
